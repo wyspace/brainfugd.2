@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Brainfuck IDE with Full Controls</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.15/lib/codemirror.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.15/theme/dracula.css">
+<style>
+  body { margin:0; background:black; color:white; height:100vh; display:flex; flex-direction:column; font-family:monospace; }
+  #editor { flex:4; position:relative; overflow:hidden; }
+  .CodeMirror { height:100%; background:black; color:white; font-size:14px; }
+  .cm-comment { color: gray; }
+  .cm-current { background: rgba(255,0,0,0.35) !important; color: white !important; border-radius: 3px; }
+
+  #controls { position:relative; padding:6px 12px; background:#111; display:flex; align-items:center; gap:12px; flex-wrap: wrap; }
+  button { background:#222; color:white; border:1px solid #444; padding:6px 12px; border-radius:6px; cursor:pointer; }
+  button:hover { border-color:#666; }
+  #speedLabel { min-width:80px; }
+
+  #memory { display:flex; flex-wrap:nowrap; padding:6px; overflow-x:auto; border-top:1px solid #333; background:#111; }
+  .cell { width:28px; height:28px; margin-right:2px; border:1px solid #444; display:flex; align-items:center; justify-content:center; font-size:12px; }
+  .cell.current { border-color:#0f0; color:#0f0; }
+
+  #output { flex:1; border-top:1px solid #333; padding:8px; background:#111; overflow-y:auto; white-space:pre-wrap; word-break:break-word; }
+</style>
+</head>
+<body>
+<div id="editor">
+  <textarea id="code"></textarea>
+</div>
+<div id="controls">
+  <button id="runBtn">Run</button>
+  <button id="pauseBtn">Pause</button>
+  <button id="continueBtn">Continue</button>
+  <button id="stopBtn">Stop</button>
+  <button id="clearBtn">Clear All</button>
+  <label><input type="checkbox" id="numbersOnly"> Numbers-only output</label>
+  <label id="speedLabel">Speed: <span id="speedVal">100</span> ms</label>
+  <input type="range" id="speedSlider" min="10" max="500" value="100" step="10">
+</div>
+<div id="memory"></div>
+<pre id="output"></pre>
+
+<script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.15/lib/codemirror.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.15/addon/mode/simple.js"></script>
+<script>
+CodeMirror.defineSimpleMode("brainfuck", {
+  start:[
+    {regex:/[\+\-<>,.\[\]]/, token:"atom"},
+    {regex:/#.*/, token:"comment"}
+  ]
+});
+
+const editor = CodeMirror.fromTextArea(document.getElementById("code"), {mode:"brainfuck", theme:"dracula", lineNumbers:true, autofocus:true});
+const runBtn = document.getElementById('runBtn');
+const pauseBtn = document.getElementById('pauseBtn');
+const continueBtn = document.getElementById('continueBtn');
+const stopBtn = document.getElementById('stopBtn');
+const clearBtn = document.getElementById('clearBtn');
+const numbersOnlyCheckbox = document.getElementById('numbersOnly');
+const outputEl = document.getElementById('output');
+const memoryEl = document.getElementById('memory');
+const speedSlider = document.getElementById('speedSlider');
+const speedVal = document.getElementById('speedVal');
+
+let pauseFlag = false;
+let stopFlag = false;
+let currentMarker = null;
+let interpreterState = null;
+
+speedSlider.addEventListener('input',()=>speedVal.textContent=speedSlider.value);
+
+function buildIndexMap(editor){
+  const map=[];
+  const lineCount=editor.lineCount();
+  for(let l=0;l<lineCount;l++){
+    const line=editor.getLine(l);
+    for(let ch=0;ch<line.length;ch++){
+      if(/[\+\-<>,.\[\]]/.test(line[ch])) map.push({line:l,ch:ch});
+    }
+  }
+  return map;
+}
+
+function buildBracketMap(code){
+  const stack=[], map=new Map();
+  for(let i=0;i<code.length;i++){
+    if(code[i]==='[') stack.push(i);
+    else if(code[i]===']'){ const j=stack.pop(); map.set(i,j); map.set(j,i); }
+  }
+  if(stack.length) throw new Error('Unmatched [ at '+stack.pop());
+  return map;
+}
+
+function renderMemory(cells,pointer,size=30){
+  memoryEl.innerHTML='';
+  const start=Math.max(0,pointer-size/2|0);
+  const end=start+size;
+  for(let i=start;i<end;i++){
+    const div=document.createElement('div');
+    div.className='cell'+(i===pointer?' current':'');
+    div.textContent=cells[i];
+    memoryEl.appendChild(div);
+  }
+}
+
+async function runBFInteractive(editor){
+  // Reset everything at start of run
+  if(currentMarker) currentMarker.clear();
+  outputEl.textContent='';
+  memoryEl.innerHTML='';
+  stopFlag=false;
+  pauseFlag=false;
+
+  const indexMap=buildIndexMap(editor);
+  const code=indexMap.map(pos=>editor.getLine(pos.line)[pos.ch]).join('');
+  const map=buildBracketMap(code);
+
+  let cells=new Uint8Array(30000);
+  let dp=0, ip=0;
+  interpreterState={cells,dp,ip,code,indexMap,map};
+
+  while(ip<code.length){
+    if(stopFlag) break;
+    if(pauseFlag){
+      await new Promise(r=>{
+        const check=()=>{ if(!pauseFlag) r(); else setTimeout(check,100); };
+        check();
+      });
+    }
+
+    if(currentMarker) currentMarker.clear();
+    const pos=indexMap[ip];
+    const nextPos=indexMap[ip+1] || {line: pos.line, ch: pos.ch+1};
+    currentMarker=editor.markText(pos, nextPos, {className:'cm-current'});
+
+    const cmd=code[ip];
+    switch(cmd){
+      case '>': dp=(dp+1)%30000; break;
+      case '<': dp=(dp-1+30000)%30000; break;
+      case '+': cells[dp]=(cells[dp]+1)&0xff; break;
+      case '-': cells[dp]=(cells[dp]-1)&0xff; break;
+      case '.': 
+        if(numbersOnlyCheckbox.checked){
+          outputEl.textContent += cells[dp] + ' ';
+        } else {
+          outputEl.textContent += String.fromCharCode(cells[dp]);
+        }
+        break;
+      case ',': {
+        const numStr=prompt("Input a number (0-255):","0");
+        let v=parseInt(numStr); if(isNaN(v))v=0; v=((v%256)+256)%256; cells[dp]=v; break;
+      }
+      case '[': if(cells[dp]===0) ip=map.get(ip); break;
+      case ']': if(cells[dp]!==0) ip=map.get(ip); break;
+    }
+    ip++;
+    interpreterState.ip=ip;
+    interpreterState.dp=dp;
+    interpreterState.cells=cells;
+    renderMemory(cells,dp);
+    await new Promise(r=>setTimeout(r,parseInt(speedSlider.value)));
+  }
+
+  if(currentMarker) currentMarker.clear();
+}
+
+runBtn.addEventListener('click',()=>runBFInteractive(editor));
+pauseBtn.addEventListener('click',()=>{pauseFlag=true;});
+continueBtn.addEventListener('click',()=>{pauseFlag=false;});
+stopBtn.addEventListener('click',()=>{
+  stopFlag=true;
+  pauseFlag=false;
+  if(currentMarker) currentMarker.clear();
+});
+clearBtn.addEventListener('click',()=>{
+  outputEl.textContent='';
+  memoryEl.innerHTML='';
+});
+</script>
+</body>
+</html>
